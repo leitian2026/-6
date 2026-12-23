@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.InputType;
 import android.view.*;
@@ -29,7 +30,8 @@ public class MainActivity extends Activity {
     private static class Tab {
         GeckoSession s;
         Tab parent;
-        String account, url = "", error;
+        String account, url = "", error, time = "";
+        long start;
         boolean back, forward;
     }
 
@@ -40,6 +42,7 @@ public class MainActivity extends Activity {
     private LinearLayout bar;
     private Button accountButton;
     private EditText address;
+    private TextView timeView;
     private ProgressBar progress;
     private TextView errorView;
     private boolean fullScreen;
@@ -87,6 +90,11 @@ public class MainActivity extends Activity {
             return true;
         });
         bar.addView(address, new LinearLayout.LayoutParams(0, -2, 1));
+        timeView = new TextView(this);
+        timeView.setTextSize(12);
+        LinearLayout.LayoutParams timeParams = new LinearLayout.LayoutParams(-2, -2);
+        timeParams.gravity = Gravity.CENTER_VERTICAL;
+        bar.addView(timeView, timeParams);
         button("⟳", v -> retry());
         root.addView(bar);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -217,6 +225,7 @@ public class MainActivity extends Activity {
         t.s.setActive(true);
         address.clearFocus();
         address.setText(t.url);
+        timeView.setText(t.time);
         progress.setVisibility(View.GONE);
         showError();
     }
@@ -278,7 +287,21 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStart(GeckoSession s, String url) {
                 t.error = null;
-                if (current == t) showError();
+                t.start = "about:blank".equals(url) ? 0 : SystemClock.elapsedRealtime();
+                t.time = "";
+                if (current != t) return;
+                showError();
+                timeView.setText(t.time);
+            }
+
+            @Override
+            public void onPageStop(GeckoSession s, boolean success) {
+                if (t.start == 0) return;
+                long ms = SystemClock.elapsedRealtime() - t.start;
+                t.start = 0;
+                if (!success) return;
+                t.time = String.format(Locale.ROOT, "%.3f秒", ms / 1000.0);
+                if (current == t) timeView.setText(t.time);
             }
 
             @Override
