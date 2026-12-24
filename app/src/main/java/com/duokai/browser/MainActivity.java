@@ -78,6 +78,14 @@ public class MainActivity extends Activity {
         accountButton.setSingleLine();
         button("‹", v -> { if (current.back) current.s.goBack(); });
         button("›", v -> { if (current.forward) current.s.goForward(); });
+        Button home = button("⌂",
+                v -> go(prefs.getString("home", "https://www.bing.com")));
+        home.setOnLongClickListener(v -> {
+            if (current.url.isEmpty()) return true;
+            prefs.edit().putString("home", current.url).apply();
+            toast("已设为主页");
+            return true;
+        });
         address = new EditText(this);
         address.setSingleLine();
         address.setHint("网址或搜索");
