@@ -4,12 +4,15 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -19,6 +22,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.*;
 import java.util.function.Consumer;
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.mozilla.geckoview.*;
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate;
 import org.mozilla.geckoview.GeckoSession.PromptDelegate;
@@ -32,7 +37,7 @@ public class MainActivity extends Activity {
         Tab parent;
         String account, url = "", error, time = "";
         long start;
-        boolean back, forward;
+        boolean back, forward, home;
     }
 
     private final Map<String, Tab> tabs = new HashMap<>();
@@ -42,7 +47,9 @@ public class MainActivity extends Activity {
     private LinearLayout bar;
     private Button accountButton;
     private EditText address;
-    private TextView timeView;
+    private TextView timeView, homeTitle;
+    private ScrollView homeView;
+    private LinearLayout grid;
     private ProgressBar progress;
     private TextView errorView;
     private boolean fullScreen;
@@ -76,16 +83,9 @@ public class MainActivity extends Activity {
         accountButton = button("", v -> accountMenu());
         accountButton.setMaxWidth(dp(96));
         accountButton.setSingleLine();
-        button("‹", v -> { if (current.back) current.s.goBack(); });
-        button("›", v -> { if (current.forward) current.s.goForward(); });
-        Button home = button("⌂",
-                v -> go(prefs.getString("home", "https://www.bing.com")));
-        home.setOnLongClickListener(v -> {
-            if (current.url.isEmpty()) return true;
-            prefs.edit().putString("home", current.url).apply();
-            toast("已设为主页");
-            return true;
-        });
+        button("‹", v -> { if (isHome()) leaveHome(); else if (current.back) current.s.goBack(); });
+        button("›", v -> { if (isHome()) leaveHome(); else if (current.forward) current.s.goForward(); });
+        button("⌂", v -> openHome());
         address = new EditText(this);
         address.setSingleLine();
         address.setHint("网址或搜索");
@@ -111,6 +111,12 @@ public class MainActivity extends Activity {
         FrameLayout content = new FrameLayout(this);
         view = new GeckoView(this);
         content.addView(view);
+        homeView = new ScrollView(this);
+        homeView.setFillViewport(true);
+        TypedValue bg = new TypedValue();
+        getTheme().resolveAttribute(android.R.attr.colorBackground, bg, true);
+        homeView.setBackgroundColor(bg.data);
+        content.addView(homeView);
         errorView = new TextView(this);
         errorView.setGravity(Gravity.CENTER);
         errorView.setClickable(true);
@@ -180,6 +186,7 @@ public class MainActivity extends Activity {
                     if (n.isEmpty()) return;
                     prefs.edit().putString("name" + current.account, n).apply();
                     accountButton.setText(n);
+                    showError();
                 }))
                 .setNegativeButton("删除当前", (d, w) -> confirmDelete())
                 .show();
@@ -230,17 +237,213 @@ public class MainActivity extends Activity {
             current = t;
             view.setSession(t.s);
         }
-        t.s.setActive(true);
+        t.s.setActive(!isHome());
         address.clearFocus();
-        address.setText(t.url);
-        timeView.setText(t.time);
         progress.setVisibility(View.GONE);
         showError();
     }
 
+    /** 按当前页面状态切换主页、错误提示和地址栏。 */
     private void showError() {
+        boolean home = isHome();
+        if (home) {
+            if (grid == null) buildHome();
+            homeTitle.setText(name(current.account));
+        }
+        homeView.setVisibility(home ? View.VISIBLE : View.GONE);
         errorView.setText(current.error);
-        errorView.setVisibility(current.error == null ? View.GONE : View.VISIBLE);
+        errorView.setVisibility(home || current.error == null ? View.GONE : View.VISIBLE);
+        if (!address.hasFocus()) address.setText(home ? "" : current.url);
+        timeView.setText(home ? "" : current.time);
+    }
+
+    // ---- 主页 ----
+
+    private boolean isHome() {
+        return current.home || current.url.isEmpty();
+    }
+
+    private void openHome() {
+        current.home = true;
+        if (current.s.isOpen()) current.s.setActive(false);
+        address.clearFocus();
+        showError();
+    }
+
+    private void leaveHome() {
+        if (current.url.isEmpty()) return;
+        current.home = false;
+        if (current.s.isOpen()) current.s.setActive(true);
+        showError();
+    }
+
+    private EditText urlInput(String hint) {
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setHint(hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        return input;
+    }
+
+    private void buildHome() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(12), dp(24), dp(12), dp(24));
+        homeTitle = new TextView(this);
+        homeTitle.setTextSize(28);
+        homeTitle.setTextColor(0xFF43945F);
+        homeTitle.setGravity(Gravity.CENTER);
+        box.addView(homeTitle);
+        TextView note = new TextView(this);
+        note.setText("独立账号 · 登录状态单独保存");
+        note.setGravity(Gravity.CENTER);
+        box.addView(note);
+        EditText search = urlInput("搜索或输入网址");
+        search.setImeOptions(EditorInfo.IME_ACTION_GO);
+        search.setOnEditorActionListener((v, action, event) -> {
+            if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
+            String text = search.getText().toString().trim();
+            search.setText("");
+            search.clearFocus();
+            go(text);
+            return true;
+        });
+        LinearLayout.LayoutParams searchParams = new LinearLayout.LayoutParams(-1, dp(56));
+        searchParams.setMargins(0, dp(24), 0, dp(24));
+        box.addView(search, searchParams);
+        grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        box.addView(grid, new LinearLayout.LayoutParams(-1, -2));
+        homeView.addView(box);
+        fillGrid();
+    }
+
+    /** 只在第一次显示主页和网址列表被修改时调用。每项是 [名称, 网址]。 */
+    private JSONArray links() {
+        String saved = prefs.getString("links", null);
+        try {
+            if (saved != null) return new JSONArray(saved);
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+        // 仅首次使用时写入的初始网址，之后完全由用户增删改
+        String[][] initial = {
+                {"meta", "https://www.meta.ai"}, {"豆包", "https://www.doubao.com"},
+                {"gemini", "https://gemini.google.com"}, {"GPT", "https://chatgpt.com"},
+                {"X", "https://x.com"}, {"油管", "https://www.youtube.com"},
+                {"claude", "https://claude.ai"}, {"grok", "https://grok.com"},
+                {"github浏览器", "https://github.com"}, {"google.com", "https://www.google.com"}};
+        JSONArray list = new JSONArray();
+        for (String[] item : initial) list.put(new JSONArray().put(item[0]).put(item[1]));
+        prefs.edit().putString("links", list.toString()).apply();
+        return list;
+    }
+
+    private void fillGrid() {
+        grid.removeAllViews();
+        JSONArray list = links();
+        LinearLayout row = null;
+        for (int i = 0; i <= list.length(); i++) {
+            if (i % 5 == 0) {
+                row = new LinearLayout(this);
+                row.setWeightSum(5);
+                grid.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            }
+            int index = i;
+            JSONArray item = list.optJSONArray(i);
+            String label = item == null ? "添加" : item.optString(0);
+            String url = item == null ? "" : item.optString(1);
+
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            cell.setPadding(0, dp(10), 0, dp(10));
+            TextView icon = new TextView(this);
+            icon.setText(item == null || label.isEmpty() ? "+"
+                    : label.substring(0, label.offsetByCodePoints(0, 1)).toUpperCase(Locale.ROOT));
+            icon.setTextSize(24);
+            icon.setGravity(Gravity.CENTER);
+            GradientDrawable shape = new GradientDrawable();
+            shape.setColor(0x22888888);
+            shape.setCornerRadius(dp(14));
+            icon.setBackground(shape);
+            cell.addView(icon, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            TextView text = new TextView(this);
+            text.setText(label);
+            text.setSingleLine();
+            text.setEllipsize(TextUtils.TruncateAt.END);
+            text.setGravity(Gravity.CENTER);
+            cell.addView(text, new LinearLayout.LayoutParams(-1, -2));
+
+            if (item == null) {
+                cell.setOnClickListener(v -> editLink(-1, "", ""));
+            } else {
+                cell.setOnClickListener(v -> go(url));
+                cell.setOnLongClickListener(v -> {
+                    new AlertDialog.Builder(this).setTitle(label)
+                            .setItems(new String[] {"编辑", "删除", "前移"}, (d, w) -> {
+                                if (w == 0) editLink(index, label, url);
+                                else changeLinks(index, w == 1);
+                            }).show();
+                    return true;
+                });
+            }
+            row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+    }
+
+    private void editLink(int index, String label, String url) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        EditText nameInput = new EditText(this);
+        nameInput.setSingleLine();
+        nameInput.setHint("名称");
+        nameInput.setText(label);
+        EditText urlField = urlInput("网址");
+        urlField.setText(url);
+        box.addView(nameInput);
+        box.addView(urlField);
+        new AlertDialog.Builder(this).setTitle(index < 0 ? "添加网站" : "编辑网站").setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定", (d, w) -> {
+                    String u = urlField.getText().toString().trim();
+                    if (u.isEmpty()) return;
+                    if (!u.contains("://")) u = "https://" + u;
+                    String n = nameInput.getText().toString().trim();
+                    if (n.isEmpty()) n = String.valueOf(Uri.parse(u).getHost());
+                    JSONArray list = links();
+                    JSONArray item = new JSONArray().put(n).put(u);
+                    try {
+                        if (index < 0) list.put(item);
+                        else list.put(index, item);
+                    } catch (JSONException e) {
+                        return;
+                    }
+                    saveLinks(list);
+                }).show();
+    }
+
+    private void changeLinks(int index, boolean remove) {
+        JSONArray list = links();
+        if (remove) {
+            list.remove(index);
+        } else {
+            if (index == 0) return;
+            JSONArray item = list.optJSONArray(index);
+            try {
+                list.put(index, list.optJSONArray(index - 1));
+                list.put(index - 1, item);
+            } catch (JSONException e) {
+                return;
+            }
+        }
+        saveLinks(list);
+    }
+
+    private void saveLinks(JSONArray list) {
+        prefs.edit().putString("links", list.toString()).apply();
+        fillGrid();
     }
 
     private void go(String text) {
@@ -251,15 +454,18 @@ public class MainActivity extends Activity {
         else url = "https://www.bing.com/search?q=" + Uri.encode(text);
         current.url = url;
         current.error = null;
-        showError();
+        current.home = false;
         address.clearFocus();
+        showError();
         getSystemService(InputMethodManager.class)
                 .hideSoftInputFromWindow(address.getWindowToken(), 0);
         ensureOpen(current);
+        current.s.setActive(true);
         current.s.loadUri(url);
     }
 
     private void retry() {
+        if (isHome()) return;
         boolean reopened = ensureOpen(current);
         boolean failed = current.error != null;
         current.error = null;
@@ -297,9 +503,7 @@ public class MainActivity extends Activity {
                 t.error = null;
                 t.start = "about:blank".equals(url) ? 0 : SystemClock.elapsedRealtime();
                 t.time = "";
-                if (current != t) return;
-                showError();
-                timeView.setText(t.time);
+                if (current == t) showError();
             }
 
             @Override
@@ -309,7 +513,7 @@ public class MainActivity extends Activity {
                 t.start = 0;
                 if (!success) return;
                 t.time = String.format(Locale.ROOT, "%.3f秒", ms / 1000.0);
-                if (current == t) timeView.setText(t.time);
+                if (current == t) showError();
             }
 
             @Override
@@ -327,7 +531,7 @@ public class MainActivity extends Activity {
                 if (url == null || url.equals("about:blank")) return;
                 t.url = url;
                 if (t.parent == null) prefs.edit().putString("url" + t.account, url).apply();
-                if (current == t && !address.hasFocus()) address.setText(url);
+                if (current == t) showError();
             }
 
             @Override
@@ -414,7 +618,8 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (fullScreen) current.s.exitFullScreen();
-        else if (current.back && current.s.isOpen()) current.s.goBack();
+        else if (isHome() && !current.url.isEmpty()) leaveHome();
+        else if (!isHome() && current.back && current.s.isOpen()) current.s.goBack();
         else if (current.parent != null) closePopup(current);
         else super.onBackPressed();
     }
@@ -422,7 +627,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (current.s.isOpen()) current.s.setActive(true);
+        if (current.s.isOpen() && !isHome()) current.s.setActive(true);
     }
 
     @Override
