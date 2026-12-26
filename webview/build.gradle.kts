@@ -7,8 +7,8 @@ android {
         applicationId = "com.duokai.webview"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.7.0"
+        versionCode = 4
+        versionName = "0.7.1"
     }
     signingConfigs {
         create("own") {
@@ -18,7 +18,14 @@ android {
             keyPassword = "duokai123"
         }
     }
-    buildTypes { release { signingConfig = signingConfigs.getByName("own") } }
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("own")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
