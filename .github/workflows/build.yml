@@ -11,6 +11,4 @@ jobs:
         with: { gradle-version: "9.7.1" }
       - run: gradle :webview:assembleRelease --stacktrace
       - uses: actions/upload-artifact@v4
-        with: { name: apk, path: webview/build/outputs/apk/release/*.apk }
-      - uses: actions/upload-artifact@v4
         with: { name: apk-chrome, path: webview/build/outputs/apk/release/*.apk }
