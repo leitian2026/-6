@@ -33,6 +33,7 @@ import android.webkit.*;
 import android.widget.*;
 import androidx.webkit.Profile;
 import androidx.webkit.ProfileStore;
+import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import java.io.File;
@@ -85,6 +86,10 @@ public class MainActivity extends Activity {
         /** 从起始页打开网址：新网页画出来之前用白底盖住旧网页。 */
         boolean cover;
         LinearLayout stripView;
+        /** 已注入到这个 WebView 的用户脚本，键是脚本编号。 */
+        final Map<String, ScriptHandler> scripts = new HashMap<>();
+        /** 这个 WebView 的脚本存储口令；没有脚本要存数据时是 null。 */
+        Map<String, String> tokens;
     }
 
     private final List<Tab> tabs = new ArrayList<>();
@@ -109,6 +114,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> files;
     private BaseAdapter switcherAdapter;
     private String chipKey;
+    private UserScripts userScripts;
+    private boolean installing;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -119,6 +126,7 @@ public class MainActivity extends Activity {
             prefs.edit().putString("ids", "1").putString("name1", "账号1")
                     .putString("current", "1").putInt("next", 2).apply();
         }
+        userScripts = new UserScripts(getApplicationContext());
         multi = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         if (!multi) toast("本机 WebView 不支持账号隔离，所有账号共用登录状态");
         Tab first = loadTabs();
@@ -366,9 +374,13 @@ public class MainActivity extends Activity {
         if (!isTablet()) popup.getMenu().add(0, 1, 0, "起始页");
         popup.getMenu().add(0, 2, 1, "当前账号改名");
         popup.getMenu().add(0, 3, 2, "删除当前账号");
+        popup.getMenu().add(0, 4, 3, "脚本");
+        popup.getMenu().add(0, 5, 4, "Greasy Fork");
         popup.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == 1) openHome();
             else if (item.getItemId() == 2) renameAccount();
+            else if (item.getItemId() == 4) showScripts();
+            else if (item.getItemId() == 5) go("https://greasyfork.org/zh-CN/scripts");
             else confirmDelete();
             return true;
         });
@@ -691,6 +703,8 @@ public class MainActivity extends Activity {
         content.removeView(t.web);
         t.web.destroy();
         t.web = null;
+        t.scripts.clear();
+        t.tokens = null;
         t.loading = LOAD_NONE;
         t.start = 0;
         t.fromTap = false;
@@ -779,6 +793,7 @@ public class MainActivity extends Activity {
         if (tabs.isEmpty()) newTab(all.get(0));
         else select(tabs.get(0));
         if (multi) deleteProfile("account" + id);
+        userScripts.removeAccount(id);
     }
 
     private void deleteProfile(String profileName) {
@@ -827,12 +842,23 @@ public class MainActivity extends Activity {
         CookieManager cookies = multi
                 ? WebViewCompat.getProfile(web).getCookieManager() : CookieManager.getInstance();
         cookies.setAcceptThirdPartyCookies(web, true);
+        for (UserScripts.Script s : userScripts.list()) applyScript(t, s);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
                 // 网页里另点了链接：按新网页重新计时
                 if (request.hasGesture()) t.fromTap = false;
+                String target = request.getUrl().toString();
+                if (request.isForMainFrame() && UserScripts.isScriptUrl(target)) {
+                    if (request.isRedirect()) {
+                        t.loading = LOAD_NONE;
+                        t.cover = false;
+                        if (current == t) refresh();
+                    }
+                    downloadScript(target);
+                    return true;
+                }
                 String scheme = request.getUrl().getScheme();
                 return !"http".equals(scheme) && !"https".equals(scheme);
             }
@@ -952,6 +978,137 @@ public class MainActivity extends Activity {
         if (request != 1 || files == null) return;
         files.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(code, data));
         files = null;
+    }
+
+    // ───────────────────────── 用户脚本 ─────────────────────────
+
+    /** 按脚本当前的开关状态，只更新这一个脚本在这个 WebView 里的注入。下次打开或刷新网页时生效。 */
+    private void applyScript(Tab t, UserScripts.Script s) {
+        ScriptHandler old = t.scripts.remove(s.id);
+        if (old != null) old.remove();
+        if (t.tokens != null) t.tokens.remove(s.id);
+        if (!s.enabled || !userScripts.list().contains(s)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
+        String js = userScripts.js(s);
+        if (js == null) return;
+        if (userScripts.needsStorage(s)) {
+            if (t.tokens == null) {
+                t.tokens = new java.util.concurrent.ConcurrentHashMap<>();
+                t.web.addJavascriptInterface(new UserScripts.Bridge(getApplicationContext(),
+                        t.account, t.tokens), UserScripts.BRIDGE);
+            }
+            t.tokens.put(s.id, s.token);
+        }
+        t.scripts.put(s.id, WebViewCompat.addDocumentStartJavaScript(
+                t.web, js, UserScripts.originRules(s.meta)));
+    }
+
+    private void applyScriptToAll(UserScripts.Script s) {
+        for (Tab t : tabs) {
+            if (t.web != null) applyScript(t, s);
+        }
+    }
+
+    /** 只在用户点安装链接时联网：下载脚本和它声明的 @require，一次性后台线程，失败不重试。 */
+    private void downloadScript(String url) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            toast("系统 WebView 版本太旧，装不了脚本");
+            return;
+        }
+        if (installing) return;
+        installing = true;
+        toast("正在下载脚本…");
+        new Thread(() -> {
+            String code = null, problem = null;
+            StringBuilder requires = new StringBuilder();
+            UserScripts.Meta meta = null;
+            try {
+                code = UserScripts.download(url);
+                meta = UserScripts.parse(code);
+                if (meta == null || meta.name.isEmpty()) problem = "这不是用户脚本";
+                else if (!UserScripts.unsupported(meta).isEmpty()) {
+                    problem = "这个脚本用到了暂不支持的接口：\n"
+                            + String.join("\n", UserScripts.unsupported(meta));
+                } else {
+                    for (String library : meta.require) {
+                        requires.append(UserScripts.download(library)).append("\n;\n");
+                    }
+                }
+            } catch (IOException e) {
+                problem = "下载失败：" + e.getMessage();
+            }
+            String source = code, message = problem;
+            UserScripts.Meta parsed = meta;
+            runOnUiThread(() -> {
+                installing = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (message != null) {
+                    new AlertDialog.Builder(this).setMessage(message)
+                            .setPositiveButton("确定", null).show();
+                } else {
+                    confirmInstall(source, requires.toString(), parsed);
+                }
+            });
+        }).start();
+    }
+
+    private void confirmInstall(String code, String requires, UserScripts.Meta meta) {
+        List<String> sites = new ArrayList<>(meta.match);
+        sites.addAll(meta.include);
+        String where = sites.isEmpty() ? "所有网站"
+                : String.join("\n", sites.subList(0, Math.min(6, sites.size())))
+                + (sites.size() > 6 ? "\n…共 " + sites.size() + " 条" : "");
+        String text = "版本 " + meta.version + "\n" + meta.description
+                + "\n\n运行网站：\n" + where
+                + "\n\n脚本能读取和修改这些网页的内容，包括已登录的账号。"
+                + (UserScripts.usesMenu(meta) ? "\n\n注意：这个脚本的菜单命令在本应用里用不了。" : "");
+        new AlertDialog.Builder(this).setTitle(meta.name).setMessage(text)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("安装", (d, w) -> {
+                    try {
+                        applyScriptToAll(userScripts.install(code, requires, meta));
+                        toast("已安装，刷新网页后生效");
+                    } catch (IOException e) {
+                        toast("保存失败");
+                    }
+                }).show();
+    }
+
+    private void showScripts() {
+        if (userScripts.list().isEmpty()) {
+            toast("还没有脚本，到 Greasy Fork 点“安装”");
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(12), 0);
+        for (UserScripts.Script s : userScripts.list()) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            Switch toggle = new Switch(this);
+            toggle.setText(s.meta.name);
+            toggle.setChecked(s.enabled);
+            toggle.setOnCheckedChangeListener((v, on) -> {
+                userScripts.setEnabled(s, on);
+                applyScriptToAll(s);
+            });
+            row.addView(toggle, new LinearLayout.LayoutParams(0, dp(52), 1));
+            ImageView delete = iconButton(Icons.CLOSE, "删除脚本", null);
+            delete.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setMessage("删除“" + s.meta.name + "”和它保存的数据？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("删除", (d, w) -> {
+                        userScripts.remove(s, ids());
+                        applyScriptToAll(s);
+                        box.removeView(row);
+                    }).show());
+            row.addView(delete, new LinearLayout.LayoutParams(dp(40), dp(40)));
+            box.addView(row);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        new AlertDialog.Builder(this).setTitle("脚本（改动后刷新网页生效）").setView(scroll)
+                .setPositiveButton("关闭", null).show();
     }
 
     // ───────────────────────── 导航 ─────────────────────────
@@ -1493,6 +1650,12 @@ public class MainActivity extends Activity {
         if (text.contains("://") || text.startsWith("about:")) url = text;
         else if (text.contains(".") && !text.contains(" ")) url = "https://" + text;
         else url = "https://www.bing.com/search?q=" + Uri.encode(text);
+        if (UserScripts.isScriptUrl(url)) {
+            address.clearFocus();
+            hideKeyboard();
+            downloadScript(url);
+            return;
+        }
         Tab t = current;
         // 只有 # 后面不同时是页内跳转，内核不会回调，不能盖
         String old = t.web == null ? null : t.web.getUrl();
