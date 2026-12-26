@@ -80,6 +80,10 @@ public class MainActivity extends Activity {
         long start, lastUsed;
         int loading;
         boolean home;
+        /** 计时从点击算起，网页开始加载时不重置。 */
+        boolean fromTap;
+        /** 从起始页打开网址：新网页画出来之前用白底盖住旧网页。 */
+        boolean cover;
         LinearLayout stripView;
     }
 
@@ -96,7 +100,7 @@ public class MainActivity extends Activity {
     private final Map<String, Bitmap> icons = new HashMap<>();
     private FrameLayout rootFrame, content;
     private TextView chip, tabCount, phoneTabCount, errorView, homeTitle, timeView;
-    private View tabCountBox, refreshButton, progressLine;
+    private View tabCountBox, refreshButton, progressLine, coverView;
     private ImageView back, forward, phoneBack, phoneForward, homeButton, menuButton;
     private EditText address;
     private ScrollView homeView;
@@ -206,6 +210,11 @@ public class MainActivity extends Activity {
         homeView.setFillViewport(true);
         homeView.setBackgroundColor(Color.rgb(245, 247, 250));
         content.addView(homeView);
+        coverView = new View(this);
+        coverView.setBackgroundColor(Color.WHITE);
+        coverView.setClickable(true);
+        coverView.setVisibility(View.GONE);
+        content.addView(coverView);
         errorView = new TextView(this);
         errorView.setGravity(Gravity.CENTER);
         errorView.setClickable(true);
@@ -684,6 +693,8 @@ public class MainActivity extends Activity {
         t.web = null;
         t.loading = LOAD_NONE;
         t.start = 0;
+        t.fromTap = false;
+        t.cover = false;
     }
 
     private List<String> ids() {
@@ -796,6 +807,8 @@ public class MainActivity extends Activity {
 
     private void startLoad(Tab t, String url) {
         t.loading = LOAD_CONNECTING;
+        t.start = 0;
+        t.fromTap = false;
         t.web.loadUrl(url);
     }
 
@@ -818,6 +831,8 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                // 网页里另点了链接：按新网页重新计时
+                if (request.hasGesture()) t.fromTap = false;
                 String scheme = request.getUrl().getScheme();
                 return !"http".equals(scheme) && !"https".equals(scheme);
             }
@@ -825,15 +840,27 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, Bitmap icon) {
                 t.error = null;
-                t.start = SystemClock.elapsedRealtime();
+                if (!t.fromTap) t.start = SystemClock.elapsedRealtime();
                 t.time = "";
                 t.loading = LOAD_STARTED;
                 if (current == t) refresh();
             }
 
             @Override
+            public void onPageCommitVisible(WebView v, String url) {
+                // 此后内核不会再画出上一页
+                if (!t.cover || t.loading == LOAD_CONNECTING) return;
+                t.cover = false;
+                if (current == t) refresh();
+            }
+
+            @Override
             public void onPageFinished(WebView v, String url) {
+                // 点击后新网页还没开始，这是上一页迟到的回调
+                if (t.fromTap && t.loading == LOAD_CONNECTING && t.error == null) return;
                 t.loading = LOAD_NONE;
+                t.fromTap = false;
+                t.cover = false;
                 if (t.start != 0) {
                     long ms = SystemClock.elapsedRealtime() - t.start;
                     t.start = 0;
@@ -941,6 +968,7 @@ public class MainActivity extends Activity {
             homeTitle.setTextColor(accountColor(t.account));
         }
         homeView.setVisibility(home ? View.VISIBLE : View.GONE);
+        coverView.setVisibility(!home && t.cover ? View.VISIBLE : View.GONE);
         errorView.setText(t.error);
         errorView.setVisibility(home || t.error == null ? View.GONE : View.VISIBLE);
         String url = home ? "" : t.url;
@@ -1007,11 +1035,17 @@ public class MainActivity extends Activity {
 
     private void goBack() {
         if (isHome()) leaveHome();
-        else if (current.web != null && current.web.canGoBack()) current.web.goBack();
+        else if (current.web != null && current.web.canGoBack()) {
+            current.fromTap = false;
+            current.web.goBack();
+        }
     }
 
     private void goForward() {
-        if (!isHome() && current.web != null && current.web.canGoForward()) current.web.goForward();
+        if (!isHome() && current.web != null && current.web.canGoForward()) {
+            current.fromTap = false;
+            current.web.goForward();
+        }
     }
 
     private void hideKeyboard() {
@@ -1454,11 +1488,16 @@ public class MainActivity extends Activity {
 
     private void go(String text) {
         if (text.isEmpty()) return;
+        long tapped = SystemClock.elapsedRealtime();
         String url;
         if (text.contains("://") || text.startsWith("about:")) url = text;
         else if (text.contains(".") && !text.contains(" ")) url = "https://" + text;
         else url = "https://www.bing.com/search?q=" + Uri.encode(text);
         Tab t = current;
+        // 只有 # 后面不同时是页内跳转，内核不会回调，不能盖
+        String old = t.web == null ? null : t.web.getUrl();
+        boolean cover = isHome() && old != null
+                && !(url.contains("#") && url.split("#")[0].equals(old.split("#")[0]));
         if (t.web == null) {
             createWeb(t);
             t.state = null;
@@ -1475,6 +1514,9 @@ public class MainActivity extends Activity {
         t.web.setVisibility(View.VISIBLE);
         t.web.onResume();
         startLoad(t, url);
+        t.start = tapped;
+        t.fromTap = true;
+        t.cover = cover;
         refresh();
     }
 
@@ -1499,7 +1541,7 @@ public class MainActivity extends Activity {
         } else if (isHome() && !current.url.isEmpty()) {
             leaveHome();
         } else if (!isHome() && current.web != null && current.web.canGoBack()) {
-            current.web.goBack();
+            goBack();
         } else {
             super.onBackPressed();
         }
