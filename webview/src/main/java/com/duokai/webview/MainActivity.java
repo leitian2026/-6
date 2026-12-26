@@ -14,6 +14,7 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
@@ -24,6 +25,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -44,10 +46,16 @@ import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONException;
 
-/** 系统 WebView 对比版。 */
+/** 系统 WebView 版：界面样式与知文一致，多标签，每个账号一个独立的 WebView Profile。 */
 public class MainActivity extends Activity {
+    private static final int BLUE = Color.rgb(35, 105, 190);
+    private static final int INK = Color.rgb(35, 45, 58);
     private static final int MUTED = Color.rgb(125, 135, 148);
+    private static final int ICON = Color.rgb(55, 65, 80);
+    private static final int FIELD = Color.rgb(238, 241, 245);
     private static final int DIVIDER = Color.rgb(228, 232, 237);
+    private static final int STRIP = Color.rgb(222, 224, 228);
+    private static final int TOOLBAR = Color.rgb(245, 246, 248);
     private static final int[] ACCOUNT_COLORS = {
             Color.rgb(35, 105, 190), Color.rgb(34, 150, 94), Color.rgb(226, 125, 35),
             Color.rgb(142, 84, 200), Color.rgb(205, 66, 72), Color.rgb(0, 148, 160),
@@ -57,33 +65,46 @@ public class MainActivity extends Activity {
             Color.rgb(142, 84, 180), Color.rgb(214, 90, 90), Color.rgb(48, 140, 160),
             Color.rgb(196, 140, 40), Color.rgb(90, 100, 120)};
 
+    /** 当前标签之外最多保留几个活着的 WebView；界面不可见时只留 2 个。 */
+    private static final int MAX_BACKGROUND = 4;
+    private static final int MAX_BACKGROUND_HIDDEN = 2;
+    private static final int LOAD_NONE = 0, LOAD_CONNECTING = 1, LOAD_STARTED = 2;
+
     private static class Tab {
         WebView web;
-        String account, url = "", error, time = "";
+        /** WebView 被回收时保存的后退历史。 */
+        Bundle state;
+        String account, url = "", title = "", error, time = "";
         /** 从起始页点开的快捷方式网址：网页报告图标时记到它名下。 */
         String iconUrl;
-        long start;
+        long start, lastUsed;
+        int loading;
         boolean home;
+        LinearLayout stripView;
     }
 
-    private final Map<String, Tab> tabs = new HashMap<>();
+    private final List<Tab> tabs = new ArrayList<>();
     private SharedPreferences prefs;
     private Tab current;
-    private boolean multi;
-    private LinearLayout bar, homeBox;
+    private boolean multi, tabsDirty, tabletLayout;
+    private long useCounter;
+    private LinearLayout root, topBar, bottomBar, homeBox, strip, switcher;
+    private HorizontalScrollView stripScroll;
     private GridLayout grid;
     private TextView searchBox;
     /** 已读到内存的快捷方式图标，键是快捷方式网址。 */
     private final Map<String, Bitmap> icons = new HashMap<>();
-    private FrameLayout content;
-    private Button accountButton;
+    private FrameLayout rootFrame, content;
+    private TextView chip, tabCount, phoneTabCount, errorView, homeTitle, timeView;
+    private View tabCountBox, refreshButton, progressLine;
+    private ImageView back, forward, phoneBack, phoneForward, homeButton, menuButton;
     private EditText address;
-    private ProgressBar progress;
-    private TextView errorView, homeTitle, timeView;
     private ScrollView homeView;
     private View fullView;
     private WebChromeClient.CustomViewCallback fullCallback;
     private ValueCallback<Uri[]> files;
+    private BaseAdapter switcherAdapter;
+    private String chipKey;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -96,48 +117,91 @@ public class MainActivity extends Activity {
         }
         multi = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
         if (!multi) toast("本机 WebView 不支持账号隔离，所有账号共用登录状态");
+        Tab first = loadTabs();
         buildUi();
-        switchTo(prefs.getString("current", ids().get(0)));
+        applyLayout();
+        select(first);
     }
 
+    // ───────────────────────── 界面 ─────────────────────────
+
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
+        rootFrame = new FrameLayout(this);
+        // 让根布局接住焦点，地址栏 clearFocus 后不会立刻又抢回去
+        rootFrame.setFocusableInTouchMode(true);
+        rootFrame.setDefaultFocusHighlightEnabled(false);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setOnApplyWindowInsetsListener((v, in) -> {
+        rootFrame.setOnApplyWindowInsetsListener((v, in) -> {
             v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
                     in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
             return in.consumeSystemWindowInsets();
         });
-        bar = new LinearLayout(this);
-        accountButton = button("", v -> accountMenu());
-        accountButton.setMaxWidth(dp(96));
-        accountButton.setSingleLine();
-        button("‹", v -> { if (isHome()) leaveHome(); else if (current.web.canGoBack()) current.web.goBack(); });
-        button("›", v -> { if (isHome()) leaveHome(); else if (current.web.canGoForward()) current.web.goForward(); });
-        button("⌂", v -> openHome());
+        rootFrame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+
+        topBar = new LinearLayout(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        chip = new TextView(this);
+        chip.setTypeface(Typeface.DEFAULT_BOLD);
+        chip.setSingleLine();
+        chip.setEllipsize(TextUtils.TruncateAt.END);
+        chip.setOnClickListener(v -> newTab(current.account));
+
+        back = iconButton(Icons.BACK, "后退", v -> goBack());
+        forward = iconButton(Icons.FORWARD, "前进", v -> goForward());
+        homeButton = iconButton(Icons.HOME, "主页", v -> openHome());
+
         address = new EditText(this);
         address.setSingleLine();
-        address.setHint("网址或搜索");
+        address.setHint("搜索或输入网址");
+        address.setTextSize(14);
+        address.setTextColor(INK);
+        address.setHintTextColor(MUTED);
         address.setSelectAllOnFocus(true);
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setImeOptions(EditorInfo.IME_ACTION_GO);
+        address.setBackground(rounded(FIELD, 20));
+        address.setPadding(dp(16), 0, dp(78), 0);
         address.setOnEditorActionListener((v, action, event) -> {
             if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
             go(address.getText().toString().trim());
             return true;
         });
-        bar.addView(address, new LinearLayout.LayoutParams(0, -2, 1));
+        address.setOnFocusChangeListener((v, focus) -> {
+            bottomBar.setVisibility(focus || tabletLayout ? View.GONE : View.VISIBLE);
+            timeView.setVisibility(focus ? View.INVISIBLE : View.VISIBLE);
+        });
         timeView = new TextView(this);
-        timeView.setTextSize(12);
-        LinearLayout.LayoutParams timeParams = new LinearLayout.LayoutParams(-2, -2);
-        timeParams.gravity = Gravity.CENTER_VERTICAL;
-        bar.addView(timeView, timeParams);
-        button("⟳", v -> retry());
-        root.addView(bar);
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progress.setVisibility(View.GONE);
-        root.addView(progress, new LinearLayout.LayoutParams(-1, dp(3)));
+        timeView.setTextSize(11);
+        timeView.setTextColor(Color.BLACK);
+        timeView.setGravity(Gravity.END);
+        FrameLayout urlBox = new FrameLayout(this);
+        urlBox.addView(address, new FrameLayout.LayoutParams(-1, -1));
+        FrameLayout.LayoutParams timeParams =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL);
+        timeParams.setMarginEnd(dp(14));
+        urlBox.addView(timeView, timeParams);
+
+        refreshButton = iconButton(Icons.REFRESH, "刷新", v -> retry());
+        tabCount = countBox();
+        tabCountBox = countButton(tabCount);
+        menuButton = iconButton(Icons.MORE, "菜单", this::showMenu);
+
+        topBar.addView(back, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        topBar.addView(forward, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        topBar.addView(homeButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout.LayoutParams urlParams = new LinearLayout.LayoutParams(0, dp(40), 1);
+        urlParams.leftMargin = dp(8);
+        topBar.addView(urlBox, urlParams);
+        topBar.addView(refreshButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        topBar.addView(tabCountBox, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        topBar.addView(menuButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        topBar.addView(chip, 0, new LinearLayout.LayoutParams(-2, dp(36)));
+
         content = new FrameLayout(this);
+        content.setBackgroundColor(Color.WHITE);
         homeView = new StartScroll(this);
         homeView.setFillViewport(true);
         homeView.setBackgroundColor(Color.rgb(245, 247, 250));
@@ -149,22 +213,477 @@ public class MainActivity extends Activity {
         errorView.setBackgroundColor(0xFF333333);
         errorView.setTextColor(0xFFFFFFFF);
         content.addView(errorView);
+        progressLine = new View(this);
+        progressLine.setVisibility(View.GONE);
+        content.addView(progressLine, new FrameLayout.LayoutParams(-1, dp(1), Gravity.TOP));
+
+        bottomBar = new LinearLayout(this);
+        bottomBar.setPadding(0, dp(4), 0, dp(4));
+        phoneBack = iconButton(Icons.BACK, "后退", v -> goBack());
+        phoneForward = iconButton(Icons.FORWARD, "前进", v -> goForward());
+        phoneTabCount = countBox();
+        View[] bottom = {
+                iconButton(Icons.MORE, "菜单", this::showMenu),
+                iconButton(Icons.REFRESH, "刷新", v -> retry()),
+                phoneBack, phoneForward,
+                iconButton(Icons.ADD, "新建标签", v -> chooseAccount()),
+                countButton(phoneTabCount)};
+        for (View v : bottom) bottomBar.addView(v, new LinearLayout.LayoutParams(0, dp(40), 1));
+
+        root.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
         root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(root);
+        root.addView(bottomBar, new LinearLayout.LayoutParams(-1, -2));
+        setContentView(rootFrame);
     }
 
-    private Button button(String text, View.OnClickListener click) {
-        Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        b.setText(text);
-        b.setMinWidth(dp(40));
-        b.setMinimumWidth(dp(40));
-        b.setOnClickListener(click);
-        bar.addView(b, new LinearLayout.LayoutParams(-2, -2));
-        return b;
+    /** 手机：账号 + 地址栏在顶部，按钮在底部。平板：标签条 + 单行工具栏。 */
+    private void applyLayout() {
+        boolean tablet = isTablet();
+        tabletLayout = tablet;
+        int visibility = tablet ? View.VISIBLE : View.GONE;
+        for (View v : new View[] {back, forward, homeButton, refreshButton, tabCountBox, menuButton}) {
+            v.setVisibility(visibility);
+        }
+        // 平板把账号标识放到地址栏之后、刷新之前；手机在最左侧
+        topBar.removeView(chip);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(36));
+        if (tablet) params.leftMargin = dp(4);
+        topBar.addView(chip, tablet ? topBar.indexOfChild(refreshButton) : 0, params);
+        bottomBar.setVisibility(tablet || address.hasFocus() ? View.GONE : View.VISIBLE);
+        if (tablet) ensureStrip();
+        if (stripScroll != null) stripScroll.setVisibility(visibility);
+        topBar.setBackgroundColor(tablet ? TOOLBAR : Color.WHITE);
+        bottomBar.setBackgroundColor(Color.WHITE);
+        rootFrame.setBackgroundColor(tablet ? STRIP : Color.WHITE);
+        getWindow().setBackgroundDrawable(new ColorDrawable(tablet ? STRIP : Color.WHITE));
+        getWindow().setStatusBarColor(tablet ? STRIP : Color.WHITE);
+        getWindow().setNavigationBarColor(tablet ? STRIP : Color.WHITE);
+        if (fullView == null) lightBars();
     }
 
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+    /** 浅色底上用深色的状态栏 / 导航栏图标。 */
+    private void lightBars() {
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+    }
+
+    private Drawable circleRipple() {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        return new RippleDrawable(ColorStateList.valueOf(Color.argb(48, 0, 0, 0)), null,
+                new InsetDrawable(mask, dp(6)));
+    }
+
+    private ImageView iconButton(int kind, String description, View.OnClickListener click) {
+        ImageView button = new ImageView(this);
+        button.setBackground(circleRipple());
+        button.setPadding(0, 0, 0, 0);
+        button.setImageDrawable(new Icons(kind, ICON, dp(24)));
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setContentDescription(description);
+        button.setOnClickListener(click);
+        return button;
+    }
+
+    private TextView countBox() {
+        TextView text = new TextView(this);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+        text.setTypeface(Typeface.DEFAULT_BOLD);
+        text.setTextColor(ICON);
+        text.setGravity(Gravity.CENTER);
+        text.setIncludeFontPadding(false);
+        GradientDrawable frame = rounded(Color.TRANSPARENT, 4);
+        frame.setStroke(dp(2), ICON);
+        text.setBackground(frame);
+        return text;
+    }
+
+    private View countButton(TextView text) {
+        FrameLayout box = new FrameLayout(this);
+        box.setBackground(circleRipple());
+        box.setPadding(0, 0, 0, 0);
+        box.addView(text, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        box.setContentDescription("标签页");
+        box.setOnClickListener(v -> showSwitcher());
+        return box;
+    }
+
+    private void updateCount() {
+        String count = String.valueOf(tabs.size());
+        tabCount.setText(count);
+        phoneTabCount.setText(count);
+    }
+
+    /** 账号标识：默认编号账号是账号色实心圆 + 白色数字，改过名的是圆点 + 名称。没变化就不处理。 */
+    private void bindChip(String id) {
+        String name = name(id);
+        String key = id + "/" + name;
+        if (key.equals(chipKey)) return;
+        chipKey = key;
+        int color = accountColor(id);
+        boolean circle = name.matches("账号\\s*\\d+");
+        chip.setText(circle ? name.substring(2).trim() : name);
+        chip.setContentDescription(name + "，新建标签");
+        chip.setTextColor(circle ? Color.WHITE : color);
+        chip.setTextSize(circle ? TypedValue.COMPLEX_UNIT_DIP : TypedValue.COMPLEX_UNIT_SP, circle ? 11 : 13);
+        chip.setIncludeFontPadding(!circle);
+        chip.setMinWidth(dp(circle ? 36 : 40));
+        chip.setMaxWidth(dp(circle ? 36 : 110));
+        chip.setGravity(circle ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
+        chip.setCompoundDrawablesWithIntrinsicBounds(circle ? null : dot(color, 8), null, null, null);
+        chip.setCompoundDrawablePadding(dp(5));
+        chip.setBackground(circle ? new InsetDrawable(dot(color, 18), dp(9))
+                : rounded(tint(color, 0.14f), 18));
+        chip.setPadding(circle ? 0 : dp(10), 0, circle ? 0 : dp(12), 0);
+    }
+
+    private Drawable dot(int color, int size) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        d.setSize(dp(size), dp(size));
+        return d;
+    }
+
+    private int tint(int color, float ratio) {
+        return Color.rgb(255 - (int) ((255 - Color.red(color)) * ratio),
+                255 - (int) ((255 - Color.green(color)) * ratio),
+                255 - (int) ((255 - Color.blue(color)) * ratio));
+    }
+
+    private void showMenu(View anchor) {
+        PopupMenu popup = new PopupMenu(this, anchor);
+        if (!isTablet()) popup.getMenu().add(0, 1, 0, "起始页");
+        popup.getMenu().add(0, 2, 1, "当前账号改名");
+        popup.getMenu().add(0, 3, 2, "删除当前账号");
+        popup.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == 1) openHome();
+            else if (item.getItemId() == 2) renameAccount();
+            else confirmDelete();
+            return true;
+        });
+        popup.show();
+    }
+
+    // ───────────────────────── 标签条（平板） ─────────────────────────
+
+    /** 第一次进入平板布局时创建，之后只增删 / 刷新对应的那一项。 */
+    private void ensureStrip() {
+        if (strip != null) return;
+        stripScroll = new HorizontalScrollView(this);
+        stripScroll.setHorizontalScrollBarEnabled(false);
+        stripScroll.setPadding(dp(4), dp(4), dp(4), 0);
+        strip = new LinearLayout(this);
+        stripScroll.addView(strip);
+        ImageView add = iconButton(Icons.ADD, "新建标签", v -> chooseAccount());
+        strip.addView(add, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        for (Tab t : tabs) addStripTab(t);
+        root.addView(stripScroll, 0, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void addStripTab(Tab t) {
+        if (strip == null) return;
+        LinearLayout item = new LinearLayout(this);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(12), 0, dp(4), 0);
+        TextView label = new TextView(this);
+        label.setTextSize(13);
+        label.setSingleLine();
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setMaxWidth(dp(160));
+        label.setCompoundDrawablesWithIntrinsicBounds(dot(accountColor(t.account), 8), null, null, null);
+        label.setCompoundDrawablePadding(dp(8));
+        item.addView(label);
+        ImageView close = new ImageView(this);
+        close.setImageDrawable(new Icons(Icons.CLOSE, ICON, dp(14)));
+        close.setScaleType(ImageView.ScaleType.CENTER);
+        close.setContentDescription("关闭标签");
+        close.setOnClickListener(v -> closeTab(t));
+        item.addView(close, new LinearLayout.LayoutParams(dp(30), dp(36)));
+        item.setOnClickListener(v -> select(t));
+        t.stripView = item;
+        // 插在“＋”前面
+        strip.addView(item, strip.getChildCount() - 1, new LinearLayout.LayoutParams(-2, dp(36)));
+        updateStripLabel(t);
+        styleStripTab(t);
+    }
+
+    private void styleStripTab(Tab t) {
+        if (t.stripView == null) return;
+        boolean selected = t == current;
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(selected ? TOOLBAR : Color.TRANSPARENT);
+        float r = dp(10);
+        shape.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
+        t.stripView.setBackground(shape);
+        t.stripView.setPadding(dp(12), 0, dp(4), 0);
+        TextView label = (TextView) t.stripView.getChildAt(0);
+        label.setTextColor(accountColor(t.account));
+        label.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        t.stripView.getChildAt(1).setVisibility(selected ? View.VISIBLE : View.GONE);
+    }
+
+    private String label(Tab t) {
+        if (t.url.isEmpty() || t.home) return "起始页";
+        if (!t.title.isEmpty()) return t.title;
+        String host = Uri.parse(t.url).getHost();
+        return host == null ? t.url : host;
+    }
+
+    private void updateStripLabel(Tab t) {
+        if (t.stripView == null) return;
+        TextView view = (TextView) t.stripView.getChildAt(0);
+        String text = label(t);
+        if (!text.contentEquals(view.getText())) view.setText(text);
+    }
+
+    // ───────────────────────── 标签切换页 ─────────────────────────
+
+    private void showSwitcher() {
+        if (switcher != null) return;
+        address.clearFocus();
+        hideKeyboard();
+        switcher = new LinearLayout(this);
+        switcher.setOrientation(LinearLayout.VERTICAL);
+        switcher.setBackgroundColor(TOOLBAR);
+        switcher.setClickable(true);
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(8), dp(8), dp(8), dp(8));
+        header.addView(iconButton(Icons.BACK, "返回", v -> hideSwitcher()),
+                new LinearLayout.LayoutParams(dp(40), dp(40)));
+        TextView title = new TextView(this);
+        title.setText("标签页");
+        title.setTextSize(18);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(INK);
+        title.setPadding(dp(8), 0, 0, 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(iconButton(Icons.ADD, "新建标签", v -> chooseAccount()),
+                new LinearLayout.LayoutParams(dp(40), dp(40)));
+        switcher.addView(header);
+
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        switcherAdapter = new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return tabs.size();
+            }
+
+            @Override
+            public Object getItem(int position) {
+                return tabs.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View reuse, ViewGroup parent) {
+                return bindCard(tabs.get(position), (LinearLayout) reuse);
+            }
+        };
+        list.setAdapter(switcherAdapter);
+        list.setSelection(Math.max(0, tabs.indexOf(current)));
+        switcher.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        rootFrame.addView(switcher, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    /** 只给屏幕上看得见的行绑定数据；行视图复用。 */
+    private View bindCard(Tab t, LinearLayout row) {
+        if (row == null) {
+            row = new LinearLayout(this);
+            row.setPadding(dp(12), dp(5), dp(12), dp(5));
+            LinearLayout card = new LinearLayout(this);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(14), dp(10), dp(4), dp(10));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            for (int i = 0; i < 3; i++) {
+                TextView text = new TextView(this);
+                text.setSingleLine();
+                text.setEllipsize(TextUtils.TruncateAt.END);
+                text.setTextSize(i == 1 ? 15 : 12);
+                text.setTextColor(i == 1 ? INK : MUTED);
+                texts.addView(text);
+            }
+            card.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+            card.addView(iconButton(Icons.CLOSE, "关闭标签", null),
+                    new LinearLayout.LayoutParams(dp(40), dp(40)));
+            row.addView(card, new LinearLayout.LayoutParams(-1, -2));
+        }
+        LinearLayout card = (LinearLayout) row.getChildAt(0);
+        LinearLayout texts = (LinearLayout) card.getChildAt(0);
+        int color = accountColor(t.account);
+        GradientDrawable shape = rounded(tint(color, 0.10f), 12);
+        shape.setStroke(dp(t == current ? 2 : 1), t == current ? color : tint(color, 0.35f));
+        card.setBackground(shape);
+        card.setPadding(dp(14), dp(10), dp(4), dp(10));
+        TextView account = (TextView) texts.getChildAt(0);
+        account.setText(name(t.account));
+        account.setTextColor(color);
+        ((TextView) texts.getChildAt(1)).setText(label(t));
+        ((TextView) texts.getChildAt(2)).setText(t.home ? "" : t.url);
+        card.getChildAt(1).setOnClickListener(v -> closeTab(t));
+        card.setOnClickListener(v -> {
+            hideSwitcher();
+            select(t);
+        });
+        return row;
+    }
+
+    private void hideSwitcher() {
+        if (switcher == null) return;
+        rootFrame.removeView(switcher);
+        switcher = null;
+        switcherAdapter = null;
+    }
+
+    // ───────────────────────── 标签与账号 ─────────────────────────
+
+    /** 读取保存的标签；旧版只有每个账号一个网址，转成每个账号一个标签。返回要选中的标签。 */
+    private Tab loadTabs() {
+        List<String> ids = ids();
+        String saved = prefs.getString("tabs", null);
+        if (saved != null) {
+            try {
+                JSONArray list = new JSONArray(saved);
+                for (int i = 0; i < list.length(); i++) {
+                    JSONArray item = list.getJSONArray(i);
+                    if (!ids.contains(item.getString(0))) continue;
+                    Tab t = tab(item.getString(0));
+                    t.url = item.getString(1);
+                    t.title = item.getString(2);
+                    t.home = item.getBoolean(3);
+                    tabs.add(t);
+                }
+            } catch (JSONException e) {
+                tabs.clear();
+            }
+        } else {
+            for (String id : ids) {
+                String url = prefs.getString("url" + id, "");
+                if (url.isEmpty()) continue;
+                Tab t = tab(id);
+                t.url = url;
+                tabs.add(t);
+            }
+            tabsDirty = true;
+        }
+        int index = prefs.getInt("tabIndex", -1);
+        if (saved != null && index >= 0 && index < tabs.size()) return tabs.get(index);
+        String account = prefs.getString("current", ids.get(0));
+        for (Tab t : tabs) {
+            if (t.account.equals(account)) return t;
+        }
+        Tab t = tab(ids.contains(account) ? account : ids.get(0));
+        tabs.add(t);
+        tabsDirty = true;
+        return t;
+    }
+
+    private void saveTabs() {
+        int index = tabs.indexOf(current);
+        if (!tabsDirty && index == prefs.getInt("tabIndex", -1)) return;
+        JSONArray list = new JSONArray();
+        for (Tab t : tabs) {
+            list.put(new JSONArray().put(t.account).put(t.url).put(t.title).put(t.home));
+        }
+        prefs.edit().putString("tabs", list.toString()).putInt("tabIndex", index)
+                .putString("current", current.account).apply();
+        tabsDirty = false;
+    }
+
+    private Tab tab(String account) {
+        Tab t = new Tab();
+        t.account = account;
+        return t;
+    }
+
+    private void newTab(String account) {
+        Tab t = tab(account);
+        tabs.add(t);
+        tabsDirty = true;
+        addStripTab(t);
+        hideSwitcher();
+        select(t);
+    }
+
+    private void select(Tab t) {
+        Tab old = current;
+        if (old != null && old != t && old.web != null) {
+            old.web.setVisibility(View.GONE);
+            old.web.onPause();
+        }
+        current = t;
+        t.lastUsed = ++useCounter;
+        if (!t.url.isEmpty() && !t.home) {
+            ensureWeb(t);
+            t.web.setVisibility(View.VISIBLE);
+            t.web.onResume();
+        }
+        address.clearFocus();
+        hideKeyboard();
+        updateCount();
+        if (old != null) styleStripTab(old);
+        styleStripTab(t);
+        if (t.stripView != null) {
+            View item = t.stripView;
+            item.post(() -> item.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, item.getWidth(), item.getHeight())));
+        }
+        trimWebViews(MAX_BACKGROUND);
+        refresh();
+    }
+
+    private void closeTab(Tab t) {
+        int index = tabs.indexOf(t);
+        if (index < 0) return;
+        tabs.remove(index);
+        tabsDirty = true;
+        if (t.stripView != null) strip.removeView(t.stripView);
+        destroyWeb(t);
+        if (t == current) {
+            current = null;
+            if (tabs.isEmpty()) {
+                // 最后一个标签关掉后，给同一账号开一个起始页
+                hideSwitcher();
+                newTab(t.account);
+                return;
+            }
+            select(tabs.get(Math.min(index, tabs.size() - 1)));
+        } else {
+            updateCount();
+        }
+        if (switcherAdapter != null) switcherAdapter.notifyDataSetChanged();
+    }
+
+    /** 当前标签之外只保留最近用过的 keep 个 WebView，其余保存后退历史后销毁。 */
+    private void trimWebViews(int keep) {
+        List<Tab> alive = new ArrayList<>();
+        for (Tab t : tabs) {
+            if (t != current && t.web != null) alive.add(t);
+        }
+        if (alive.size() <= keep) return;
+        alive.sort((a, b) -> Long.compare(b.lastUsed, a.lastUsed));
+        for (Tab t : alive.subList(keep, alive.size())) {
+            Bundle state = new Bundle();
+            t.state = t.web.saveState(state) == null ? null : state;
+            destroyWeb(t);
+        }
+    }
+
+    private void destroyWeb(Tab t) {
+        if (t.web == null) return;
+        content.removeView(t.web);
+        t.web.destroy();
+        t.web = null;
+        t.loading = LOAD_NONE;
+        t.start = 0;
     }
 
     private List<String> ids() {
@@ -176,29 +695,39 @@ public class MainActivity extends Activity {
         return prefs.getString("name" + id, "账号" + id);
     }
 
-    private void accountMenu() {
+    /** 新建标签：先选账号，也可以当场新建账号。 */
+    private void chooseAccount() {
         List<String> ids = ids();
-        String[] names = ids.stream().map(this::name).toArray(String[]::new);
-        new AlertDialog.Builder(this).setTitle("账号")
-                .setItems(names, (d, i) -> switchTo(ids.get(i)))
-                .setPositiveButton("新建", (d, w) -> ask("新账号名称", "", n -> {
-                    int next = prefs.getInt("next", 2);
-                    String id = String.valueOf(next);
-                    List<String> all = ids();
-                    all.add(id);
-                    prefs.edit().putString("ids", String.join(",", all))
-                            .putString("name" + id, n.isEmpty() ? "账号" + id : n)
-                            .putInt("next", next + 1).apply();
-                    switchTo(id);
-                }))
-                .setNeutralButton("改名当前", (d, w) -> ask("改名", name(current.account), n -> {
-                    if (n.isEmpty()) return;
-                    prefs.edit().putString("name" + current.account, n).apply();
-                    accountButton.setText(n);
-                    showError();
-                }))
-                .setNegativeButton("删除当前", (d, w) -> confirmDelete())
-                .show();
+        List<String> names = new ArrayList<>();
+        for (String id : ids) names.add(name(id));
+        names.add("＋ 新建账号");
+        new AlertDialog.Builder(this).setTitle("用哪个账号打开")
+                .setItems(names.toArray(new String[0]), (d, i) -> {
+                    if (i < ids.size()) newTab(ids.get(i));
+                    else createAccount();
+                }).show();
+    }
+
+    private void createAccount() {
+        ask("新账号名称", "", n -> {
+            int next = prefs.getInt("next", 2);
+            String id = String.valueOf(next);
+            List<String> all = ids();
+            all.add(id);
+            prefs.edit().putString("ids", String.join(",", all))
+                    .putString("name" + id, n.isEmpty() ? "账号" + id : n)
+                    .putInt("next", next + 1).apply();
+            newTab(id);
+        });
+    }
+
+    private void renameAccount() {
+        String id = current.account;
+        ask("改名", name(id), n -> {
+            if (n.isEmpty()) return;
+            prefs.edit().putString("name" + id, n).apply();
+            refresh();
+        });
     }
 
     private void ask(String title, String initial, Consumer<String> done) {
@@ -211,36 +740,70 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void switchTo(String id) {
-        prefs.edit().putString("current", id).apply();
-        accountButton.setText(name(id));
-        if (current != null) {
-            current.web.setVisibility(View.GONE);
-            current.web.onPause();
+    private void confirmDelete() {
+        String id = current.account;
+        if (ids().size() == 1) {
+            toast("至少保留一个账号");
+            return;
         }
-        Tab t = tabs.get(id);
-        boolean created = t == null;
-        if (created) {
-            t = newTab(id);
-            tabs.put(id, t);
-        }
-        current = t;
-        t.web.setVisibility(View.VISIBLE);
-        t.web.onResume();
-        if (created && !t.url.isEmpty()) t.web.loadUrl(t.url);
-        address.clearFocus();
-        progress.setVisibility(View.GONE);
-        showError();
+        new AlertDialog.Builder(this).setMessage("删除“" + name(id) + "”和它的标签、网站数据？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (d, w) -> deleteAccount(id)).show();
     }
 
-    private Tab newTab(String id) {
-        Tab t = new Tab();
-        t.account = id;
-        t.url = prefs.getString("url" + id, "");
+    private void deleteAccount(String id) {
+        List<String> all = ids();
+        all.remove(id);
+        prefs.edit().putString("ids", String.join(",", all))
+                .remove("name" + id).remove("url" + id).apply();
+        for (int i = tabs.size() - 1; i >= 0; i--) {
+            Tab t = tabs.get(i);
+            if (!t.account.equals(id)) continue;
+            tabs.remove(i);
+            if (t.stripView != null) strip.removeView(t.stripView);
+            destroyWeb(t);
+        }
+        current = null;
+        tabsDirty = true;
+        if (tabs.isEmpty()) newTab(all.get(0));
+        else select(tabs.get(0));
+        if (multi) deleteProfile("account" + id);
+    }
+
+    private void deleteProfile(String profileName) {
+        ProfileStore store = ProfileStore.getInstance();
+        Profile profile = store.getProfile(profileName);
+        if (profile == null) return;
+        try {
+            store.deleteProfile(profileName);
+        } catch (IllegalStateException e) {
+            // 本次运行中用过的账号不能直接删，改为清空它的数据
+            profile.getCookieManager().removeAllCookies(null);
+            profile.getWebStorage().deleteAllData();
+        }
+    }
+
+    // ───────────────────────── 网页 ─────────────────────────
+
+    /** 标签第一次真正要显示网页时才创建 WebView；被回收过的优先恢复后退历史。 */
+    private void ensureWeb(Tab t) {
+        if (t.web != null) return;
+        createWeb(t);
+        boolean restored = t.state != null && t.web.restoreState(t.state) != null;
+        t.state = null;
+        if (!restored && !t.url.isEmpty()) startLoad(t, t.url);
+    }
+
+    private void startLoad(Tab t, String url) {
+        t.loading = LOAD_CONNECTING;
+        t.web.loadUrl(url);
+    }
+
+    private void createWeb(Tab t) {
         WebView web = new WebView(this);
         t.web = web;
         // setProfile 必须在 WebView 做任何其他事之前调用
-        if (multi) WebViewCompat.setProfile(web, "account" + id);
+        if (multi) WebViewCompat.setProfile(web, "account" + t.account);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -264,26 +827,30 @@ public class MainActivity extends Activity {
                 t.error = null;
                 t.start = SystemClock.elapsedRealtime();
                 t.time = "";
-                if (current == t) showError();
+                t.loading = LOAD_STARTED;
+                if (current == t) refresh();
             }
 
             @Override
             public void onPageFinished(WebView v, String url) {
-                if (t.start == 0) return;
-                long ms = SystemClock.elapsedRealtime() - t.start;
-                t.start = 0;
-                if (t.error == null) {
-                    t.time = String.format(Locale.ROOT, "%.3f秒", ms / 1000.0);
+                t.loading = LOAD_NONE;
+                if (t.start != 0) {
+                    long ms = SystemClock.elapsedRealtime() - t.start;
+                    t.start = 0;
+                    if (t.error == null) t.time = String.format(Locale.ROOT, "%.3f秒", ms / 1000.0);
                 }
-                if (current == t) showError();
+                if (current == t) refresh();
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView v, String url, boolean reload) {
                 if (url == null || url.equals("about:blank")) return;
-                t.url = url;
-                prefs.edit().putString("url" + t.account, url).apply();
-                if (current == t) showError();
+                if (!url.equals(t.url)) {
+                    t.url = url;
+                    tabsDirty = true;
+                    updateStripLabel(t);
+                }
+                if (current == t) refresh();
             }
 
             @Override
@@ -291,18 +858,14 @@ public class MainActivity extends Activity {
                     WebResourceError error) {
                 if (!request.isForMainFrame()) return;
                 t.error = "打开失败（" + error.getDescription() + "）\n\n点这里重试";
-                if (current == t) showError();
+                if (current == t) refresh();
             }
 
             @Override
             public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
-                content.removeView(v);
-                v.destroy();
-                tabs.remove(t.account);
-                if (current == t) {
-                    current = null;
-                    switchTo(t.account);
-                }
+                destroyWeb(t);
+                t.state = null;
+                if (current == t) select(t);
                 return true;
             }
         });
@@ -314,10 +877,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onProgressChanged(WebView v, int p) {
-                if (current != t) return;
-                progress.setProgress(p);
-                progress.setVisibility(p > 0 && p < 100 ? View.VISIBLE : View.GONE);
+            public void onReceivedTitle(WebView v, String title) {
+                if (title == null || title.equals(t.title) || title.equals("about:blank")) return;
+                t.title = title;
+                tabsDirty = true;
+                updateStripLabel(t);
             }
 
             @Override
@@ -334,7 +898,7 @@ public class MainActivity extends Activity {
             public void onHideCustomView() {
                 if (fullView == null) return;
                 ((ViewGroup) getWindow().getDecorView()).removeView(fullView);
-                getWindow().getDecorView().setSystemUiVisibility(0);
+                lightBars();
                 fullView = null;
                 fullCallback.onCustomViewHidden();
             }
@@ -354,7 +918,6 @@ public class MainActivity extends Activity {
             }
         });
         content.addView(web, 0);
-        return t;
     }
 
     @Override
@@ -364,54 +927,54 @@ public class MainActivity extends Activity {
         files = null;
     }
 
-    private void confirmDelete() {
-        String id = current.account;
-        if (ids().size() == 1) {
-            toast("至少保留一个账号");
-            return;
-        }
-        new AlertDialog.Builder(this).setMessage("删除“" + name(id) + "”和它的网站数据？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("删除", (d, w) -> {
-                    List<String> all = ids();
-                    all.remove(id);
-                    prefs.edit().putString("ids", String.join(",", all))
-                            .remove("name" + id).remove("url" + id).apply();
-                    switchTo(all.get(0));
-                    Tab t = tabs.remove(id);
-                    if (t != null) {
-                        content.removeView(t.web);
-                        t.web.destroy();
-                    }
-                    if (multi) deleteProfile("account" + id);
-                }).show();
-    }
+    // ───────────────────────── 导航 ─────────────────────────
 
-    private void deleteProfile(String profileName) {
-        ProfileStore store = ProfileStore.getInstance();
-        Profile profile = store.getProfile(profileName);
-        if (profile == null) return;
-        try {
-            store.deleteProfile(profileName);
-        } catch (IllegalStateException e) {
-            // 本次运行中用过的账号不能直接删，改为清空它的数据
-            profile.getCookieManager().removeAllCookies(null);
-            profile.getWebStorage().deleteAllData();
-        }
-    }
-
-    private void showError() {
+    /** 把当前标签的状态画到界面上。 */
+    private void refresh() {
+        Tab t = current;
         boolean home = isHome();
+        bindChip(t.account);
         if (home) {
             if (grid == null) buildHome();
-            homeTitle.setText(name(current.account));
-            homeTitle.setTextColor(accountColor(current.account));
+            String name = name(t.account);
+            if (!name.contentEquals(homeTitle.getText())) homeTitle.setText(name);
+            homeTitle.setTextColor(accountColor(t.account));
         }
         homeView.setVisibility(home ? View.VISIBLE : View.GONE);
-        errorView.setText(current.error);
-        errorView.setVisibility(home || current.error == null ? View.GONE : View.VISIBLE);
-        if (!address.hasFocus()) address.setText(home ? "" : current.url);
-        timeView.setText(home ? "" : current.time);
+        errorView.setText(t.error);
+        errorView.setVisibility(home || t.error == null ? View.GONE : View.VISIBLE);
+        String url = home ? "" : t.url;
+        if (!address.hasFocus() && !url.contentEquals(address.getText())) address.setText(url);
+        String time = home ? "" : t.time;
+        if (!time.contentEquals(timeView.getText())) timeView.setText(time);
+        boolean canBack = home ? !t.url.isEmpty() : t.web != null && t.web.canGoBack();
+        boolean canForward = !home && t.web != null && t.web.canGoForward();
+        setEnabled(back, canBack);
+        setEnabled(phoneBack, canBack);
+        setEnabled(forward, canForward);
+        setEnabled(phoneForward, canForward);
+        showProgress(home ? LOAD_NONE : t.loading);
+        updateStripLabel(t);
+    }
+
+    private void setEnabled(View button, boolean enabled) {
+        if (button.isEnabled() == enabled) return;
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : 0.3f);
+    }
+
+    /** 网页顶端的细线：浅色 = 连接中，蓝色 = 加载中，完成后淡出。 */
+    private void showProgress(int state) {
+        if (state == LOAD_NONE) {
+            if (progressLine.getVisibility() != View.VISIBLE) return;
+            progressLine.animate().alpha(0).setDuration(180)
+                    .withEndAction(() -> progressLine.setVisibility(View.GONE));
+            return;
+        }
+        progressLine.animate().cancel();
+        progressLine.setAlpha(1);
+        progressLine.setBackgroundColor(state == LOAD_STARTED ? BLUE : tint(BLUE, 0.35f));
+        progressLine.setVisibility(View.VISIBLE);
     }
 
     private boolean isHome() {
@@ -419,17 +982,41 @@ public class MainActivity extends Activity {
     }
 
     private void openHome() {
-        current.home = true;
-        current.web.onPause();
+        if (!current.url.isEmpty() && !current.home) {
+            current.home = true;
+            tabsDirty = true;
+        }
+        if (current.web != null) {
+            current.web.setVisibility(View.GONE);
+            current.web.onPause();
+        }
         address.clearFocus();
-        showError();
+        hideKeyboard();
+        refresh();
     }
 
     private void leaveHome() {
         if (current.url.isEmpty()) return;
         current.home = false;
+        tabsDirty = true;
+        ensureWeb(current);
+        current.web.setVisibility(View.VISIBLE);
         current.web.onResume();
-        showError();
+        refresh();
+    }
+
+    private void goBack() {
+        if (isHome()) leaveHome();
+        else if (current.web != null && current.web.canGoBack()) current.web.goBack();
+    }
+
+    private void goForward() {
+        if (!isHome() && current.web != null && current.web.canGoForward()) current.web.goForward();
+    }
+
+    private void hideKeyboard() {
+        getSystemService(InputMethodManager.class)
+                .hideSoftInputFromWindow(address.getWindowToken(), 0);
     }
 
     private EditText urlInput(String hint) {
@@ -518,6 +1105,7 @@ public class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
         if (grid != null) applyHomeWidth();
+        applyLayout();
     }
 
     /** 手机上搜索框固定在网页区域中间偏下半个快捷方式处；平板整块居中。只在系统测量时计算。 */
@@ -870,35 +1458,47 @@ public class MainActivity extends Activity {
         if (text.contains("://") || text.startsWith("about:")) url = text;
         else if (text.contains(".") && !text.contains(" ")) url = "https://" + text;
         else url = "https://www.bing.com/search?q=" + Uri.encode(text);
-        current.url = url;
-        current.iconUrl = null;
-        current.error = null;
-        current.home = false;
+        Tab t = current;
+        if (t.web == null) {
+            createWeb(t);
+            t.state = null;
+        }
+        t.url = url;
+        t.title = "";
+        t.iconUrl = null;
+        t.error = null;
+        t.time = "";
+        t.home = false;
+        tabsDirty = true;
         address.clearFocus();
-        showError();
-        getSystemService(InputMethodManager.class)
-                .hideSoftInputFromWindow(address.getWindowToken(), 0);
-        current.web.onResume();
-        current.web.loadUrl(url);
+        hideKeyboard();
+        t.web.setVisibility(View.VISIBLE);
+        t.web.onResume();
+        startLoad(t, url);
+        refresh();
     }
 
     private void retry() {
         if (isHome()) return;
         current.error = null;
-        showError();
-        current.web.loadUrl(current.url);
+        // 没有 WebView 时 ensureWeb 本身就会加载，不重复发起
+        if (current.web == null) ensureWeb(current);
+        else startLoad(current, current.url);
+        refresh();
     }
 
     @Override
     public void onBackPressed() {
         if (fullView != null) {
             ((ViewGroup) getWindow().getDecorView()).removeView(fullView);
-            getWindow().getDecorView().setSystemUiVisibility(0);
+            lightBars();
             fullView = null;
             fullCallback.onCustomViewHidden();
+        } else if (switcher != null) {
+            hideSwitcher();
         } else if (isHome() && !current.url.isEmpty()) {
             leaveHome();
-        } else if (!isHome() && current.web.canGoBack()) {
+        } else if (!isHome() && current.web != null && current.web.canGoBack()) {
             current.web.goBack();
         } else {
             super.onBackPressed();
@@ -908,22 +1508,30 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (!isHome()) current.web.onResume();
+        if (!isHome() && current.web != null) current.web.onResume();
     }
 
     @Override
     protected void onStop() {
-        current.web.onPause();
+        if (current.web != null) current.web.onPause();
+        saveTabs();
         super.onStop();
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN && content != null) trimWebViews(MAX_BACKGROUND_HIDDEN);
+    }
+
+    @Override
     protected void onDestroy() {
-        for (Tab t : tabs.values()) {
-            content.removeView(t.web);
-            t.web.destroy();
-        }
+        for (Tab t : tabs) destroyWeb(t);
         super.onDestroy();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
     private void toast(String text) {
